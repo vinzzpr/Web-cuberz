@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>VZC1 Controller — Auto Connect</title>
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#040814; --accent:#00f0ff; --muted:rgba(180,230,240,0.7);
+    --good:#38ef7d; --bad:#ff6b6b;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:linear-gradient(180deg,var(--bg),#061226);color:#eaffff;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;display:flex;align-items:center;justify-content:center;padding:20px}
+  .card{width:100%;max-width:980px;background:rgba(255,255,255,0.02);border-radius:12px;padding:18px;border:1px solid rgba(0,240,255,0.04);box-shadow:0 18px 60px rgba(0,0,0,0.6)}
+  h1{margin:4px 0 8px 0;font-family:Orbitron,monospace}
+  p.lead{margin:0;color:var(--muted)}
+  .row{display:flex;gap:10px;align-items:center;margin-top:14px}
+  input.ip{flex:1;padding:12px;border-radius:10px;border:1px dashed rgba(255,255,255,0.04);background:transparent;color:#eaffff;font-size:15px}
+  button.primary{padding:11px 14px;border-radius:10px;border:none;background:linear-gradient(90deg,var(--accent),#7afcff);color:#001818;font-weight:800;cursor:pointer}
+  .status-line{display:flex;gap:10px;align-items:center;margin-top:12px}
+  .dot{width:12px;height:12px;border-radius:50%;background:var(--bad);box-shadow:0 6px 20px rgba(0,0,0,0.6)}
+  .status-text{color:var(--muted);font-size:14px}
+  .controls{display:none;flex-direction:column;gap:12px;margin-top:18px}
+  .control-row{display:flex;gap:12px}
+  .control-btn{padding:12px 18px;border-radius:12px;border:none;background:linear-gradient(90deg,#002a34,#003a44);color:#bffaff;font-weight:700;cursor:pointer;min-width:140px}
+  .info{margin-top:12px;color:var(--muted);font-size:13px}
+  .fade-in{animation:fadeIn .36s ease both}
+  @keyframes fadeIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+  .small-muted{color:var(--muted);font-size:13px;margin-top:8px}
+  .center{display:flex;align-items:center;justify-content:center}
+  .ip-card{background:linear-gradient(180deg, rgba(255,255,255,0.01), rgba(0,0,0,0.04));padding:14px;border-radius:12px;border:1px solid rgba(255,255,255,0.02)}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>VZC1 Controller</h1>
+    <p class="lead">Masukkan IP HP target lalu tunggu konfirmasi otomatis. Jika HP sudah terhubung, akan langsung pindah ke halaman kontrol.</p>
+
+    <div style="margin-top:16px" class="ip-card">
+      <div class="row">
+        <input id="ipInput" class="ip" placeholder="Contoh: 192.168.1.10:8080 — masukkan IP lalu tunggu..." />
+        <button id="checkBtn" class="primary">Cek</button>
+      </div>
+
+      <div class="status-line">
+        <div id="dot" class="dot" title="status"></div>
+        <div id="statusText" class="status-text">Belum cek</div>
+      </div>
+
+      <div class="small-muted">Status dicek otomatis saat kamu mengetik (debounce). Otomatis pindah ke kontrol ketika server & phone sudah connected.</div>
+    </div>
+
+    <!-- area kontrol (hidden until connected) -->
+    <div id="controls" class="controls fade-in">
+      <div style="margin-top:8px" class="info">Terhubung ke: <strong id="ipShow"></strong></div>
+      <div class="control-row" style="margin-top:10px">
+        <button id="btnSenter" class="control-btn">SENTER</button>
+        <button id="btnGetar" class="control-btn">GETERR</button>
+        <button id="btnMusik" class="control-btn">MUSIKK</button>
+      </div>
+      <div class="info">Pastikan HP membuka <code>/phone</code> (mis. <em>http://192.168.1.10:8080/phone</em>) agar perintah dieksekusi.</div>
+    </div>
+
+  </div>
+
+<script>
+/*
+ - Debounced auto-check of http://<IP>/status when user types IP.
+ - If status.clients > 0 -> show connected and automatically show control area.
+ - Polling while connected every 2500ms to ensure still connected.
+ - 'Cek' button triggers immediate check.
+*/
+
+const ipInput = document.getElementById('ipInput');
+const checkBtn = document.getElementById('checkBtn');
+const dot = document.getElementById('dot');
+const statusText = document.getElementById('statusText');
+const controls = document.getElementById('controls');
+const ipShow = document.getElementById('ipShow');
+
+let debounceTimer = null;
+let pollTimer = null;
+let lastIp = '';
+let autoNavigated = false;
+
+function setStatusVisual(ok, text){
+  if (ok) {
+    dot.style.background = 'var(--good)';
+    statusText.innerText = text || 'Terhubung';
+    statusText.style.color = 'var(--good)';
+  } else {
+    dot.style.background = 'var(--bad)';
+    statusText.innerText = text || 'Belum terhubung';
+    statusText.style.color = 'var(--muted)';
+  }
+}
+
+function saveIp(ip){
+  try { localStorage.setItem('vzc_ip', ip); } catch(e){}
+}
+
+function loadIp(){
+  try { return localStorage.getItem('vzc_ip') || ''; } catch(e){ return ''; }
+}
+
+async function checkStatusOnce(ip){
+  if (!ip) {
+    setStatusVisual(false, 'Masukkan IP terlebih dahulu');
+    return { ok:false };
+  }
+  // try fetch /status
+  const url = 'http://' + ip + '/status';
+  try {
+    const res = await fetch(url, { cache: 'no-store', method: 'GET' , mode: 'cors' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const j = await res.json();
+    // format: { ok:true, clients, lastSeen, serverTime }
+    if (j && j.clients && j.clients > 0) {
+      setStatusVisual(true, `Terhubung (clients: ${j.clients})`);
+      return { ok:true, clients: j.clients, raw: j };
+    } else {
+      setStatusVisual(false, `Server online — clients: ${j.clients || 0}`);
+      return { ok:false, clients: j.clients || 0, raw: j };
+    }
+  } catch(err){
+    setStatusVisual(false, `Gagal jangkau server — ${err.message}`);
+    return { ok:false, error: err };
+  }
+}
+
+function startPolling(ip){
+  stopPolling();
+  pollTimer = setInterval(async ()=>{
+    const r = await checkStatusOnce(ip);
+    if (!r.ok) {
+      // if lost connection after previously auto-navigated, hide controls
+      if (autoNavigated) {
+        // if no clients now, hide controls and mark autoNavigated false
+        if (r.clients === 0) {
+          autoNavigated = false;
+          hideControls();
+        }
+      }
+    }
+  }, 2500);
+}
+
+function stopPolling(){
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function showControls(ip){
+  ipShow.innerText = ip;
+  controls.style.display = 'flex';
+  saveIp(ip);
+}
+
+function hideControls(){
+  controls.style.display = 'none';
+  ipShow.innerText = '';
+}
+
+/* On successful connect, automatically navigate to control area (show controls) */
+async function handleIpInput(ip){
+  lastIp = ip;
+  if (!ip) {
+    setStatusVisual(false, 'Masukkan IP...');
+    hideControls();
+    stopPolling();
+    return;
+  }
+  // immediate quick check
+  const r = await checkStatusOnce(ip);
+  if (r.ok) {
+    // auto show controls and start polling
+    autoNavigated = true;
+    showControls(ip);
+    startPolling(ip);
+  } else {
+    // not connected yet; hide control area but keep polling for when user wants to press Cek
+    hideControls();
+    // don't auto start polling yet unless already navigated before
+  }
+}
+
+const debouncedHandle = (ip)=>{
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(()=> { handleIpInput(ip); }, 700);
+};
+
+// trigger while typing
+ipInput.addEventListener('input', (e)=>{
+  const ip = e.target.value.trim();
+  debouncedHandle(ip);
+});
+
+// 'Cek' button forces an immediate check
+checkBtn.addEventListener('click', async ()=>{
+  const ip = ipInput.value.trim();
+  if (!ip) { setStatusVisual(false, 'Isi IP dulu'); return; }
+  const r = await checkStatusOnce(ip);
+  if (r.ok) {
+    autoNavigated = true;
+    showControls(ip);
+    startPolling(ip);
+  } else {
+    hideControls();
+    stopPolling();
+  }
+});
+
+// load saved ip on open
+window.addEventListener('load', ()=>{
+  const saved = loadIp();
+  if (saved) {
+    ipInput.value = saved;
+    debouncedHandle(saved);
+  } else {
+    setStatusVisual(false, 'Isi IP untuk mulai');
+  }
+});
+
+/* ---------- Control buttons post to /cmd ---------- */
+const btnSenter = document.getElementById('btnSenter');
+const btnGetar = document.getElementById('btnGetar');
+const btnMusik = document.getElementById('btnMusik');
+
+async function postCmd(ip, payload){
+  try {
+    const url = 'http://' + ip + '/cmd';
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return await res.json().catch(()=>({ok:true}));
+  } catch(err){
+    alert('Gagal kirim perintah: ' + err.message);
+    // try to re-check status after failure
+    const chk = await checkStatusOnce(lastIp);
+    if (!chk.ok) { autoNavigated = false; hideControls(); stopPolling(); }
+    throw err;
+  }
+}
+
+btnSenter.addEventListener('click', async ()=>{
+  const ip = ipInput.value.trim();
+  if (!ip) return alert('Isi IP target dulu');
+  try {
+    if (btnSenter.dataset.on === '1') {
+      btnSenter.dataset.on = '0'; btnSenter.innerText = 'SENTER';
+      await postCmd(ip, { cmd: 'senter_off' });
+    } else {
+      btnSenter.dataset.on = '1'; btnSenter.innerText = 'SENTER (ON)';
+      await postCmd(ip, { cmd: 'senter_on' });
+    }
+  } catch(e){}
+});
+
+btnGetar.addEventListener('click', async ()=>{
+  const ip = ipInput.value.trim();
+  if (!ip) return alert('Isi IP target dulu');
+  try { await postCmd(ip, { cmd: 'getar' }); } catch(e){}
+});
+
+btnMusik.addEventListener('click', async ()=>{
+  const ip = ipInput.value.trim();
+  if (!ip) return alert('Isi IP target dulu');
+  try { await postCmd(ip, { cmd: 'musik_toggle' }); } catch(e){}
+});
+
+// cleanup on unload
+window.addEventListener('beforeunload', ()=> { stopPolling(); });
+</script>
+</body>
+</html>
